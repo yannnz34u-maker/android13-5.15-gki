@@ -169,40 +169,52 @@ jobs:
         run: |
           set -euo pipefail
 
-          TOOLCHAIN_DIR="$HOME/toolchains/$CLANG_VERSION"
-
-          rm -rf "$TOOLCHAIN_DIR"
-          mkdir -p "$TOOLCHAIN_DIR"
-          cd "$TOOLCHAIN_DIR"
+          REPO_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86"
+          CLONE_DIR="$RUNNER_TEMP/clang-repo"
+          TOOLCHAIN_DIR=""
 
           echo "Clang version: $CLANG_VERSION"
 
-          OK=0
-          for BRANCH in "$CLANG_BRANCH" main; do
-            CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$BRANCH/$CLANG_VERSION.tar.gz"
+          # Method 1: git sparse clone (hanya folder clang yang dibutuhkan)
+          for BRANCH in "$CLANG_BRANCH" main-kernel main; do
+            echo "Trying git sparse clone, branch: $BRANCH"
+            rm -rf "$CLONE_DIR"
 
-            echo "Trying branch: $BRANCH"
-            echo "Downloading: $CLANG_URL"
-
-            if curl -L --fail --retry 5 --retry-delay 3 \
-                 "$CLANG_URL" \
-                 -o clang.tar.gz; then
-              OK=1
-              echo "Clang branch used: $BRANCH"
+            if git clone --depth=1 --filter=blob:none --sparse \
+                 --branch "$BRANCH" "$REPO_URL" "$CLONE_DIR" &&
+               git -C "$CLONE_DIR" sparse-checkout set "$CLANG_VERSION" &&
+               [[ -x "$CLONE_DIR/$CLANG_VERSION/bin/clang" ]]; then
+              TOOLCHAIN_DIR="$CLONE_DIR/$CLANG_VERSION"
+              echo "Clang branch used: $BRANCH (git)"
               break
             fi
           done
 
-          if [[ "$OK" -ne 1 ]]; then
-            echo "::error::Failed to download $CLANG_VERSION"
-            exit 1
+          # Method 2: tarball archive (fallback)
+          if [[ -z "$TOOLCHAIN_DIR" ]]; then
+            for BRANCH in "$CLANG_BRANCH" main-kernel main; do
+              URL="$REPO_URL/+archive/refs/heads/$BRANCH/$CLANG_VERSION.tar.gz"
+              DEST="$HOME/toolchains/$CLANG_VERSION"
+
+              echo "Trying archive, branch: $BRANCH"
+              echo "Downloading: $URL"
+
+              rm -rf "$DEST"
+              mkdir -p "$DEST"
+
+              if curl -L --fail --retry 3 --retry-delay 3 \
+                   "$URL" -o "$RUNNER_TEMP/clang.tar.gz" &&
+                 tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C "$DEST" &&
+                 [[ -x "$DEST/bin/clang" ]]; then
+                TOOLCHAIN_DIR="$DEST"
+                echo "Clang branch used: $BRANCH (archive)"
+                break
+              fi
+            done
           fi
 
-          tar -xzf clang.tar.gz
-          rm -f clang.tar.gz
-
-          if [[ ! -x "$TOOLCHAIN_DIR/bin/clang" ]]; then
-            echo "::error::Clang executable not found"
+          if [[ -z "$TOOLCHAIN_DIR" ]]; then
+            echo "::error::Failed to download $CLANG_VERSION"
             exit 1
           fi
 
