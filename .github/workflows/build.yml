@@ -15,10 +15,10 @@ on:
         default: "gki-android13-5.15"
         type: string
 
-      clang_version:
-        description: "AOSP clang version for Android 13 GKI 5.15"
+      neutron_tag:
+        description: "Neutron Clang release tag (clang-build-catalogue)"
         required: true
-        default: "clang-r450784e"
+        default: "06092026"
         type: string
 
 permissions:
@@ -34,10 +34,10 @@ jobs:
       KERNEL_REPO: https://github.com/yannnz34u-maker/android13-5.15-gki.git
       KERNEL_BRANCH: gki-android13-5.15
 
-      # Clang resmi AOSP untuk android13-5.15 = clang-r450784e (Clang 14).
-      # Bisa diganti lewat input clang_version saat menjalankan workflow.
-      CLANG_VERSION: ${{ inputs.clang_version }}
-      CLANG_BRANCH: android13-release
+      # Neutron Clang (24.0.0git) dari Neutron-Toolchains/clang-build-catalogue.
+      # Tag bisa diganti lewat input neutron_tag saat menjalankan workflow.
+      NEUTRON_TAG: ${{ inputs.neutron_tag }}
+      NEUTRON_REPO: Neutron-Toolchains/clang-build-catalogue
 
       KSUN_REPO: https://github.com/pershoot/KernelSU-Next.git
       KSUN_BRANCH: ${{ inputs.ksun_branch }}
@@ -163,66 +163,81 @@ jobs:
             gcc-aarch64-linux-gnu \
             gcc-arm-linux-gnueabi
 
-      # 5. Download AOSP Clang for Android 13 (5.15)
-      - name: Download AOSP Clang
+      # 5. Download Neutron Clang
+      - name: Download Neutron Clang
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          REPO_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86"
-          CLONE_DIR="$RUNNER_TEMP/clang-repo"
-          TOOLCHAIN_DIR=""
+          TOOLCHAIN_DIR="$HOME/toolchains/neutron-clang-$NEUTRON_TAG"
+          ARCHIVE_DIR="$RUNNER_TEMP/neutron-archive"
 
-          echo "Clang version: $CLANG_VERSION"
+          rm -rf "$TOOLCHAIN_DIR" "$ARCHIVE_DIR"
+          mkdir -p "$TOOLCHAIN_DIR" "$ARCHIVE_DIR"
 
-          # Method 1: git sparse clone (hanya folder clang yang dibutuhkan)
-          for BRANCH in "$CLANG_BRANCH" main-kernel main; do
-            echo "Trying git sparse clone, branch: $BRANCH"
-            rm -rf "$CLONE_DIR"
+          echo "Neutron Clang tag: $NEUTRON_TAG"
 
-            if git clone --depth=1 --filter=blob:none --sparse \
-                 --branch "$BRANCH" "$REPO_URL" "$CLONE_DIR" &&
-               git -C "$CLONE_DIR" sparse-checkout set "$CLANG_VERSION" &&
-               [[ -x "$CLONE_DIR/$CLANG_VERSION/bin/clang" ]]; then
-              TOOLCHAIN_DIR="$CLONE_DIR/$CLANG_VERSION"
-              echo "Clang branch used: $BRANCH (git)"
-              break
-            fi
-          done
+          OK=0
 
-          # Method 2: tarball archive (fallback)
-          if [[ -z "$TOOLCHAIN_DIR" ]]; then
-            for BRANCH in "$CLANG_BRANCH" main-kernel main; do
-              URL="$REPO_URL/+archive/refs/heads/$BRANCH/$CLANG_VERSION.tar.gz"
-              DEST="$HOME/toolchains/$CLANG_VERSION"
-
-              echo "Trying archive, branch: $BRANCH"
-              echo "Downloading: $URL"
-
-              rm -rf "$DEST"
-              mkdir -p "$DEST"
-
-              if curl -L --fail --retry 3 --retry-delay 3 \
-                   "$URL" -o "$RUNNER_TEMP/clang.tar.gz" &&
-                 tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C "$DEST" &&
-                 [[ -x "$DEST/bin/clang" ]]; then
-                TOOLCHAIN_DIR="$DEST"
-                echo "Clang branch used: $BRANCH (archive)"
-                break
-              fi
-            done
+          # Method 1: GitHub CLI (nama asset dicari otomatis)
+          if gh release download "$NEUTRON_TAG" \
+               --repo "$NEUTRON_REPO" \
+               --pattern '*.tar.zst' \
+               --dir "$ARCHIVE_DIR"; then
+            OK=1
           fi
 
-          if [[ -z "$TOOLCHAIN_DIR" ]]; then
-            echo "::error::Failed to download $CLANG_VERSION"
+          # Method 2: direct URL (fallback)
+          if [[ "$OK" -ne 1 ]]; then
+            URL="https://github.com/$NEUTRON_REPO/releases/download/$NEUTRON_TAG/neutron-clang-$NEUTRON_TAG.tar.zst"
+            echo "Downloading: $URL"
+
+            if curl -L --fail --retry 5 --retry-delay 3 \
+                 "$URL" \
+                 -o "$ARCHIVE_DIR/neutron-clang-$NEUTRON_TAG.tar.zst"; then
+              OK=1
+            fi
+          fi
+
+          if [[ "$OK" -ne 1 ]]; then
+            echo "::error::Failed to download Neutron Clang $NEUTRON_TAG"
             exit 1
           fi
 
+          ARCHIVE="$(find "$ARCHIVE_DIR" -type f -name '*.tar.zst' | head -n 1)"
+
+          echo "Extracting: $ARCHIVE"
+          ls -lh "$ARCHIVE"
+
+          tar -I zstd -xf "$ARCHIVE" -C "$TOOLCHAIN_DIR"
+          rm -rf "$ARCHIVE_DIR"
+
+          CLANG_BIN="$(
+            find "$TOOLCHAIN_DIR" \
+              -maxdepth 3 \
+              \( -type f -o -type l \) \
+              -name clang \
+              -path '*/bin/*' \
+              -print \
+              -quit
+          )"
+
+          if [[ -z "$CLANG_BIN" ]]; then
+            echo "::error::clang executable not found in Neutron toolchain"
+            exit 1
+          fi
+
+          CLANG_BIN_DIR="$(dirname "$CLANG_BIN")"
+
+          echo "Clang bin dir: $CLANG_BIN_DIR"
+
           echo "TOOLCHAIN_DIR=$TOOLCHAIN_DIR" >> "$GITHUB_ENV"
-          echo "$TOOLCHAIN_DIR/bin" >> "$GITHUB_PATH"
+          echo "$CLANG_BIN_DIR" >> "$GITHUB_PATH"
 
       # 6. Verify compiler
-      - name: Verify AOSP Clang
+      - name: Verify Neutron Clang
         shell: bash
         run: |
           set -euo pipefail
@@ -426,8 +441,7 @@ jobs:
           cd "$KERNEL_DIR"
 
           echo "Kernel: Android 13 GKI 5.15"
-          echo "Compiler: $CLANG_VERSION"
-          echo "Compiler branch: $CLANG_BRANCH"
+          echo "Compiler: Neutron Clang $NEUTRON_TAG"
           echo "Localversion: $LOCALVERSION"
           echo "Build jobs: $(nproc)"
 
