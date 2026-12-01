@@ -15,6 +15,12 @@ on:
         default: "gki-android13-5.15"
         type: string
 
+      clang_version:
+        description: "AOSP clang version (latest: clang-r614150)"
+        required: true
+        default: "clang-r614150"
+        type: string
+
 permissions:
   contents: read
 
@@ -28,11 +34,10 @@ jobs:
       KERNEL_REPO: https://github.com/yannnz34u-maker/android13-5.15-gki.git
       KERNEL_BRANCH: gki-android13-5.15
 
-      # Default clang untuk android13-5.15 (resmi AOSP: r450784e).
-      # Kalau kernel source punya build.config.constants, versinya
-      # otomatis dibaca dari situ (lihat step "Detect Clang Version").
-      CLANG_VERSION_DEFAULT: r450784e
-      CLANG_BRANCH: android13-release
+      # AOSP clang terbaru (Clang 23.0.1). Bisa diganti lewat input
+      # clang_version saat menjalankan workflow.
+      CLANG_VERSION: ${{ inputs.clang_version }}
+      CLANG_BRANCH: main
 
       KSUN_REPO: https://github.com/pershoot/KernelSU-Next.git
       KSUN_BRANCH: ${{ inputs.ksun_branch }}
@@ -124,34 +129,7 @@ jobs:
           echo "Kernel branch: $KERNEL_BRANCH"
           echo "Kernel version verified."
 
-      # 4. Detect clang version that matches this 5.15 source
-      - name: Detect Clang Version
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          CONST="$KERNEL_DIR/build.config.constants"
-          DETECTED=""
-
-          if [[ -f "$CONST" ]]; then
-            DETECTED="$(
-              grep -oE '^CLANG_VERSION=[A-Za-z0-9]+' "$CONST" |
-                head -n 1 |
-                cut -d= -f2 || true
-            )"
-          fi
-
-          if [[ -n "$DETECTED" ]]; then
-            CLANG_VERSION="clang-$DETECTED"
-            echo "Clang version from build.config.constants: $CLANG_VERSION"
-          else
-            CLANG_VERSION="clang-$CLANG_VERSION_DEFAULT"
-            echo "build.config.constants not found, using default: $CLANG_VERSION"
-          fi
-
-          echo "CLANG_VERSION=$CLANG_VERSION" >> "$GITHUB_ENV"
-
-      # 5. Install dependencies
+      # 4. Install dependencies
       - name: Install Build Dependencies
         shell: bash
         run: |
@@ -185,7 +163,7 @@ jobs:
             gcc-aarch64-linux-gnu \
             gcc-arm-linux-gnueabi
 
-      # 6. Download AOSP Clang for Android 13 (5.15)
+      # 5. Download latest AOSP Clang
       - name: Download AOSP Clang
         shell: bash
         run: |
@@ -200,7 +178,7 @@ jobs:
           echo "Clang version: $CLANG_VERSION"
 
           OK=0
-          for BRANCH in "$CLANG_BRANCH" main; do
+          for BRANCH in "$CLANG_BRANCH" main-kernel; do
             CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$BRANCH/$CLANG_VERSION.tar.gz"
 
             echo "Trying branch: $BRANCH"
@@ -231,7 +209,7 @@ jobs:
           echo "TOOLCHAIN_DIR=$TOOLCHAIN_DIR" >> "$GITHUB_ENV"
           echo "$TOOLCHAIN_DIR/bin" >> "$GITHUB_PATH"
 
-      # 7. Verify compiler
+      # 6. Verify compiler
       - name: Verify AOSP Clang
         shell: bash
         run: |
@@ -248,7 +226,7 @@ jobs:
           echo "LLD path:"
           command -v ld.lld
 
-      # 8. Verify optimization tools
+      # 7. Verify optimization tools
       - name: Verify Optimization Tools
         shell: bash
         run: |
@@ -259,7 +237,7 @@ jobs:
           echo "Build threads: $(nproc)"
           echo "LLVM IAS available."
 
-      # 9. Integrate KernelSU-Next
+      # 8. Integrate KernelSU-Next
       - name: Integrate KernelSU-Next
         shell: bash
         run: |
@@ -293,7 +271,7 @@ jobs:
 
           echo "KernelSU-Next integration completed."
 
-      # 10. Apply SUSFS
+      # 9. Apply SUSFS
       - name: Apply SUSFS
         shell: bash
         run: |
@@ -351,7 +329,7 @@ jobs:
 
           echo "SUSFS patch applied."
 
-      # 11. Configure GKI
+      # 10. Configure GKI
       - name: Configure GKI Defconfig
         shell: bash
         run: |
@@ -377,6 +355,10 @@ jobs:
             -e LTO_CLANG_THIN \
             -d LTO_CLANG_FULL \
             -d LTO_NONE
+
+          # Clang baru + source 5.15 -> jangan gagal karena warning baru
+          ./scripts/config --file "$CONFIG_FILE" \
+            -d WERROR
 
           # Stack protector
           ./scripts/config --file "$CONFIG_FILE" \
@@ -423,7 +405,7 @@ jobs:
             exit 1
           fi
 
-      # 12. Build kernel
+      # 11. Build kernel
       - name: Build Wowo-Quantum Kernel
         shell: bash
         run: |
@@ -470,7 +452,7 @@ jobs:
             fi
           fi
 
-      # 13. Verify output
+      # 12. Verify output
       - name: Verify Kernel Output
         shell: bash
         run: |
@@ -493,7 +475,7 @@ jobs:
           cp "$IMAGE" "$GITHUB_WORKSPACE/Image"
           cp out/.config "$GITHUB_WORKSPACE/kernel.config"
 
-      # 14. Checkout AnyKernel3
+      # 13. Checkout AnyKernel3
       - name: Checkout AnyKernel3
         uses: actions/checkout@v4
         with:
@@ -502,7 +484,7 @@ jobs:
           path: AnyKernel3
           fetch-depth: 1
 
-      # 15. Configure AnyKernel3 (universal, tanpa device check)
+      # 14. Configure AnyKernel3 (universal, tanpa device check)
       - name: Configure Wowo-Quantum AnyKernel3
         shell: bash
         run: |
@@ -558,7 +540,7 @@ jobs:
 
           cat anykernel.sh
 
-      # 16. Package ZIP
+      # 15. Package ZIP
       - name: Package Wowo-Quantum ZIP
         shell: bash
         run: |
@@ -576,7 +558,7 @@ jobs:
 
           ls -lh "$GITHUB_WORKSPACE/$ZIP_NAME"
 
-      # 17. Upload AnyKernel3 ZIP
+      # 16. Upload AnyKernel3 ZIP
       - name: Upload Wowo-Quantum ZIP
         uses: actions/upload-artifact@v4
         with:
@@ -585,7 +567,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      # 18. Upload kernel Image
+      # 17. Upload kernel Image
       - name: Upload Kernel Image
         uses: actions/upload-artifact@v4
         with:
@@ -594,7 +576,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      # 19. Upload kernel config
+      # 18. Upload kernel config
       - name: Upload Kernel Config
         uses: actions/upload-artifact@v4
         with:
@@ -602,7 +584,7 @@ jobs:
           path: kernel.config
           if-no-files-found: error
 
-      # 20. Upload build log
+      # 19. Upload build log
       - name: Upload Build Log
         if: always()
         uses: actions/upload-artifact@v4
