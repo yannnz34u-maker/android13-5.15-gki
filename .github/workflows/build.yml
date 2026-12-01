@@ -16,9 +16,9 @@ on:
         type: string
 
       clang_version:
-        description: "AOSP clang version (latest: clang-r614150)"
+        description: "AOSP clang version for Android 13 GKI 5.15"
         required: true
-        default: "clang-r614150"
+        default: "clang-r450784e"
         type: string
 
 permissions:
@@ -34,10 +34,10 @@ jobs:
       KERNEL_REPO: https://github.com/yannnz34u-maker/android13-5.15-gki.git
       KERNEL_BRANCH: gki-android13-5.15
 
-      # AOSP clang terbaru (Clang 23.0.1). Bisa diganti lewat input
-      # clang_version saat menjalankan workflow.
+      # Clang resmi AOSP untuk android13-5.15 = clang-r450784e (Clang 14).
+      # Bisa diganti lewat input clang_version saat menjalankan workflow.
       CLANG_VERSION: ${{ inputs.clang_version }}
-      CLANG_BRANCH: main
+      CLANG_BRANCH: android13-release
 
       KSUN_REPO: https://github.com/pershoot/KernelSU-Next.git
       KSUN_BRANCH: ${{ inputs.ksun_branch }}
@@ -163,7 +163,7 @@ jobs:
             gcc-aarch64-linux-gnu \
             gcc-arm-linux-gnueabi
 
-      # 5. Download latest AOSP Clang
+      # 5. Download AOSP Clang for Android 13 (5.15)
       - name: Download AOSP Clang
         shell: bash
         run: |
@@ -178,7 +178,7 @@ jobs:
           echo "Clang version: $CLANG_VERSION"
 
           OK=0
-          for BRANCH in "$CLANG_BRANCH" main-kernel; do
+          for BRANCH in "$CLANG_BRANCH" main; do
             CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$BRANCH/$CLANG_VERSION.tar.gz"
 
             echo "Trying branch: $BRANCH"
@@ -356,7 +356,7 @@ jobs:
             -d LTO_CLANG_FULL \
             -d LTO_NONE
 
-          # Clang baru + source 5.15 -> jangan gagal karena warning baru
+          # Jangan gagal karena warning
           ./scripts/config --file "$CONFIG_FILE" \
             -d WERROR
 
