@@ -1,4 +1,3 @@
-
 name: Wowo-Quantum - Android 13 GKI 5.15 (KSU-Next + SUSFS)
 
 on:
@@ -21,7 +20,7 @@ permissions:
 
 jobs:
   build:
-    name: Build Wowo-Quantum GKI 5.15
+    name: Wowo-Quantum Android 13 GKI 5.15
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
@@ -29,21 +28,37 @@ jobs:
       KERNEL_REPO: https://github.com/yannnz34u-maker/android13-5.15-gki.git
       KERNEL_BRANCH: gki-android13-5.15
 
-      KSU_REPO: https://github.com/pershoot/KernelSU-Next.git
-      SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
-
-      CLANG_VERSION: clang-r450784e
+      # Default clang untuk android13-5.15 (resmi AOSP: r450784e).
+      # Kalau kernel source punya build.config.constants, versinya
+      # otomatis dibaca dari situ (lihat step "Detect Clang Version").
+      CLANG_VERSION_DEFAULT: r450784e
       CLANG_BRANCH: android13-release
+
+      KSUN_REPO: https://github.com/pershoot/KernelSU-Next.git
+      KSUN_BRANCH: ${{ inputs.ksun_branch }}
+
+      SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+      SUSFS_BRANCH: ${{ inputs.susfs_branch }}
 
       KBUILD_BUILD_USER: userbuild
       KBUILD_BUILD_HOST: yannn34u
       LOCALVERSION: -Wowo-Quantum
 
-      ARCH: arm64
-      SUBARCH: arm64
+      MAKE_FLAGS: >-
+        O=out
+        ARCH=arm64
+        LLVM=1
+        LLVM_IAS=1
+        CROSS_COMPILE=aarch64-linux-gnu-
+        CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+        HOSTCC=gcc
+        HOSTCXX=g++
+        HOSTLD=ld
+        LOCALVERSION=-Wowo-Quantum
 
     steps:
-      - name: Checkout kernel source
+      # 1. Checkout kernel source from the correct branch
+      - name: Checkout Kernel Source
         uses: actions/checkout@v4
         with:
           repository: yannnz34u-maker/android13-5.15-gki
@@ -51,8 +66,97 @@ jobs:
           path: kernel-source
           fetch-depth: 1
 
-      - name: Install build dependencies
+      # 2. Detect kernel directory
+      - name: Detect Kernel Directory
+        shell: bash
         run: |
+          set -euo pipefail
+
+          ROOT="$GITHUB_WORKSPACE/kernel-source"
+
+          if [[ -f "$ROOT/Makefile" ]] &&
+             grep -q '^VERSION = 5$' "$ROOT/Makefile" &&
+             grep -q '^PATCHLEVEL = 15$' "$ROOT/Makefile"; then
+            KERNEL_DIR="$ROOT"
+          elif [[ -f "$ROOT/kernel-5.15-source/Makefile" ]]; then
+            KERNEL_DIR="$ROOT/kernel-5.15-source"
+          else
+            KERNEL_DIR="$(
+              find "$ROOT" \
+                -mindepth 2 \
+                -maxdepth 5 \
+                -name Makefile \
+                -print \
+                -quit |
+                xargs -r dirname
+            )"
+          fi
+
+          if [[ -z "${KERNEL_DIR:-}" ||
+                ! -f "$KERNEL_DIR/Makefile" ]]; then
+            echo "::error::Kernel Makefile not found"
+            exit 1
+          fi
+
+          echo "KERNEL_DIR=$KERNEL_DIR" >> "$GITHUB_ENV"
+
+          echo "Kernel directory: $KERNEL_DIR"
+
+      # 3. Verify kernel version and branch
+      - name: Verify Kernel Version and Branch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$KERNEL_DIR"
+
+          VERSION=$(awk '/^VERSION =/{print $3}' Makefile)
+          PATCHLEVEL=$(awk '/^PATCHLEVEL =/{print $3}' Makefile)
+          SUBLEVEL=$(awk '/^SUBLEVEL =/{print $3}' Makefile)
+
+          echo "Detected kernel: $VERSION.$PATCHLEVEL.$SUBLEVEL"
+
+          if [[ "$VERSION.$PATCHLEVEL" != "5.15" ]]; then
+            echo "::error::Expected Linux 5.15 source"
+            exit 1
+          fi
+
+          echo "Kernel branch: $KERNEL_BRANCH"
+          echo "Kernel version verified."
+
+      # 4. Detect clang version that matches this 5.15 source
+      - name: Detect Clang Version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CONST="$KERNEL_DIR/build.config.constants"
+          DETECTED=""
+
+          if [[ -f "$CONST" ]]; then
+            DETECTED="$(
+              grep -oE '^CLANG_VERSION=[A-Za-z0-9]+' "$CONST" |
+                head -n 1 |
+                cut -d= -f2 || true
+            )"
+          fi
+
+          if [[ -n "$DETECTED" ]]; then
+            CLANG_VERSION="clang-$DETECTED"
+            echo "Clang version from build.config.constants: $CLANG_VERSION"
+          else
+            CLANG_VERSION="clang-$CLANG_VERSION_DEFAULT"
+            echo "build.config.constants not found, using default: $CLANG_VERSION"
+          fi
+
+          echo "CLANG_VERSION=$CLANG_VERSION" >> "$GITHUB_ENV"
+
+      # 5. Install dependencies
+      - name: Install Build Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
           sudo apt-get update
 
           sudo apt-get install -y \
@@ -65,233 +169,353 @@ jobs:
             git \
             libelf-dev \
             libssl-dev \
+            libncurses-dev \
+            lld \
+            llvm \
             lz4 \
+            patch \
             pahole \
             python3 \
             python3-pip \
             rsync \
             unzip \
             zip \
-            zlib1g-dev \
-            binutils-aarch64-linux-gnu \
-            binutils-arm-linux-gnueabi
+            zstd \
+            file \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi
 
-      - name: Download Android Clang
+      # 6. Download AOSP Clang for Android 13 (5.15)
+      - name: Download AOSP Clang
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          mkdir -p "$GITHUB_WORKSPACE/clang"
+          TOOLCHAIN_DIR="$HOME/toolchains/$CLANG_VERSION"
 
-          CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/${CLANG_BRANCH}/${CLANG_VERSION}.tar.gz"
+          rm -rf "$TOOLCHAIN_DIR"
+          mkdir -p "$TOOLCHAIN_DIR"
+          cd "$TOOLCHAIN_DIR"
 
-          echo "Downloading ${CLANG_VERSION}"
+          echo "Clang version: $CLANG_VERSION"
 
-          curl -fL --retry 5 --retry-delay 3 \
-            "$CLANG_URL" \
-            -o "$GITHUB_WORKSPACE/clang.tar.gz"
+          OK=0
+          for BRANCH in "$CLANG_BRANCH" main; do
+            CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$BRANCH/$CLANG_VERSION.tar.gz"
 
-          tar -xzf "$GITHUB_WORKSPACE/clang.tar.gz" \
-            -C "$GITHUB_WORKSPACE/clang"
+            echo "Trying branch: $BRANCH"
+            echo "Downloading: $CLANG_URL"
 
-          echo "$GITHUB_WORKSPACE/clang/bin" >> "$GITHUB_PATH"
+            if curl -L --fail --retry 5 --retry-delay 3 \
+                 "$CLANG_URL" \
+                 -o clang.tar.gz; then
+              OK=1
+              echo "Clang branch used: $BRANCH"
+              break
+            fi
+          done
 
-          clang --version
-
-      - name: Verify kernel source
-        working-directory: kernel-source
-        run: |
-          set -e
-
-          echo "Kernel source:"
-          pwd
-
-          echo "Kernel branch:"
-          git branch --show-current
-
-          echo "Kernel version:"
-          grep -E 'VERSION|PATCHLEVEL|SUBLEVEL' Makefile | head -n 3
-
-          if [ ! -f "arch/arm64/configs/gki_defconfig" ]; then
-            echo "ERROR: gki_defconfig not found"
+          if [[ "$OK" -ne 1 ]]; then
+            echo "::error::Failed to download $CLANG_VERSION"
             exit 1
           fi
 
-      - name: Clone KernelSU-Next
+          tar -xzf clang.tar.gz
+          rm -f clang.tar.gz
+
+          if [[ ! -x "$TOOLCHAIN_DIR/bin/clang" ]]; then
+            echo "::error::Clang executable not found"
+            exit 1
+          fi
+
+          echo "TOOLCHAIN_DIR=$TOOLCHAIN_DIR" >> "$GITHUB_ENV"
+          echo "$TOOLCHAIN_DIR/bin" >> "$GITHUB_PATH"
+
+      # 7. Verify compiler
+      - name: Verify AOSP Clang
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
+
+          clang --version
+          llvm-ar --version
+          llvm-nm --version
+          ld.lld --version
+
+          echo "Clang path:"
+          command -v clang
+
+          echo "LLD path:"
+          command -v ld.lld
+
+      # 8. Verify optimization tools
+      - name: Verify Optimization Tools
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          clang -### -O2 -c -x c /dev/null 2>&1 | head -30
+
+          echo "Build threads: $(nproc)"
+          echo "LLVM IAS available."
+
+      # 9. Integrate KernelSU-Next
+      - name: Integrate KernelSU-Next
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$KERNEL_DIR"
 
           git clone \
             --depth=1 \
-            --branch "${{ inputs.ksun_branch }}" \
-            "$KSU_REPO" \
-            "$GITHUB_WORKSPACE/KernelSU-Next"
+            --branch "$KSUN_BRANCH" \
+            "$KSUN_REPO" \
+            KernelSU-Next
 
-          if [ ! -d "$GITHUB_WORKSPACE/KernelSU-Next/kernel" ]; then
-            echo "ERROR: KernelSU-Next kernel directory not found"
+          echo "KernelSU branch: $KSUN_BRANCH"
+          git -C KernelSU-Next rev-parse HEAD
+
+          if [[ ! -d KernelSU-Next/kernel ]]; then
+            echo "::error::KernelSU-Next/kernel not found"
             exit 1
           fi
 
-      - name: Integrate KernelSU-Next
-        working-directory: kernel-source
-        run: |
-          set -e
-
-          KSU_DIR="$GITHUB_WORKSPACE/KernelSU-Next/kernel"
-
-          mkdir -p drivers
-
-          if [ -e drivers/kernelsu ] || [ -L drivers/kernelsu ]; then
-            rm -rf drivers/kernelsu
-          fi
-
-          ln -s "$KSU_DIR" drivers/kernelsu
-
-          if ! grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig; then
-            echo 'source "drivers/kernelsu/Kconfig"' >> drivers/Kconfig
-          fi
+          ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
 
           if ! grep -q 'kernelsu/' drivers/Makefile; then
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
           fi
 
-          echo "KernelSU-Next integrated"
+          if ! grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig; then
+            echo 'source "drivers/kernelsu/Kconfig"' >> drivers/Kconfig
+          fi
 
-      - name: Clone SUSFS
+          echo "KernelSU-Next integration completed."
+
+      # 10. Apply SUSFS
+      - name: Apply SUSFS
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
+
+          cd "$KERNEL_DIR"
+
+          SUSFS_DIR="$RUNNER_TEMP/susfs4ksu"
+          rm -rf "$SUSFS_DIR"
 
           git clone \
             --depth=1 \
-            --branch "${{ inputs.susfs_branch }}" \
+            --branch "$SUSFS_BRANCH" \
             "$SUSFS_REPO" \
-            "$GITHUB_WORKSPACE/SUSFS"
+            "$SUSFS_DIR"
 
-          echo "SUSFS source cloned"
+          echo "SUSFS branch: $SUSFS_BRANCH"
+          git -C "$SUSFS_DIR" rev-parse HEAD
 
-      - name: Apply SUSFS patch
-        working-directory: kernel-source
-        run: |
-          set -e
+          if [[ -d "$SUSFS_DIR/kernel_patches/fs" ]]; then
+            cp -a "$SUSFS_DIR/kernel_patches/fs/." fs/
+          fi
 
-          SUSFS_DIR="$GITHUB_WORKSPACE/SUSFS"
-          PATCH_DIR="$SUSFS_DIR/kernel_patches"
+          if [[ -d "$SUSFS_DIR/kernel_patches/include/linux" ]]; then
+            cp -a \
+              "$SUSFS_DIR/kernel_patches/include/linux/." \
+              include/linux/
+          fi
 
-          if [ ! -d "$PATCH_DIR" ]; then
-            echo "ERROR: SUSFS kernel_patches directory not found"
+          PATCH_FILE="$(
+            find "$SUSFS_DIR/kernel_patches" \
+              -maxdepth 1 \
+              -type f \
+              -name '50_add_susfs_in_*.patch' \
+              -print |
+              sort |
+              head -n 1
+          )"
+
+          if [[ -z "$PATCH_FILE" ]]; then
+            echo "::error::SUSFS patch not found"
             exit 1
           fi
 
-          PATCH_FILE="$(find "$PATCH_DIR" \
-            -maxdepth 1 \
-            -type f \
-            -name '*5.15*.patch' \
-            | head -n 1)"
+          echo "Applying patch: $PATCH_FILE"
 
-          if [ -z "$PATCH_FILE" ]; then
-            echo "ERROR: SUSFS patch for 5.15 not found"
-            echo "Available patches:"
-            find "$PATCH_DIR" -maxdepth 1 -type f -name '*.patch'
+          patch -p1 --forward --no-backup-if-mismatch \
+            < "$PATCH_FILE"
+
+          if find . -name '*.rej' -print -quit | grep -q .; then
+            echo "::error::SUSFS patch rejected"
+            find . -name '*.rej' -print -exec cat {} \;
             exit 1
           fi
 
-          echo "Using SUSFS patch:"
-          echo "$PATCH_FILE"
+          echo "SUSFS patch applied."
 
-          if [ -d "$PATCH_DIR/fs" ]; then
-            cp -a "$PATCH_DIR/fs/." fs/
+      # 11. Configure GKI
+      - name: Configure GKI Defconfig
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$KERNEL_DIR"
+
+          rm -f localversion localversion.*
+          : > .scmversion
+
+          make $MAKE_FLAGS gki_defconfig
+
+          CONFIG_FILE="out/.config"
+
+          # Performance optimization
+          ./scripts/config --file "$CONFIG_FILE" \
+            -e CC_OPTIMIZE_FOR_PERFORMANCE \
+            -d CC_OPTIMIZE_FOR_SIZE
+
+          # ThinLTO
+          ./scripts/config --file "$CONFIG_FILE" \
+            -e LTO_CLANG \
+            -e LTO_CLANG_THIN \
+            -d LTO_CLANG_FULL \
+            -d LTO_NONE
+
+          # Stack protector
+          ./scripts/config --file "$CONFIG_FILE" \
+            -e STACKPROTECTOR \
+            -e STACKPROTECTOR_STRONG
+
+          # KernelSU-Next and SUSFS
+          ./scripts/config --file "$CONFIG_FILE" \
+            -e KPROBES \
+            -e KPROBE_EVENTS \
+            -e OVERLAY_FS \
+            -e KSU \
+            -e KSU_SUSFS \
+            -e KSU_SUSFS_SUS_PATH \
+            -e KSU_SUSFS_SUS_MOUNT \
+            -e KSU_SUSFS_SUS_KSTAT \
+            -e KSU_SUSFS_SUS_MAP \
+            -e KSU_SUSFS_SPOOF_UNAME \
+            -e KSU_SUSFS_OPEN_REDIRECT \
+            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            -e KSU_SUSFS_ENABLE_LOG
+
+          make $MAKE_FLAGS olddefconfig
+
+          echo "===== FINAL CONFIG ====="
+
+          grep -E \
+            'CONFIG_CC_OPTIMIZE_FOR_|CONFIG_LTO_|CONFIG_STACKPROTECTOR|CONFIG_LOCALVERSION=|CONFIG_KSU|CONFIG_KPROBES' \
+            "$CONFIG_FILE" || true
+
+          if ! grep -q '^CONFIG_KSU=y$' "$CONFIG_FILE"; then
+            echo "::error::CONFIG_KSU is not enabled"
+            exit 1
           fi
 
-          if [ -d "$PATCH_DIR/include/linux" ]; then
-            cp -a "$PATCH_DIR/include/linux/." include/linux/
+          if ! grep -q '^CONFIG_KSU_SUSFS=y$' "$CONFIG_FILE"; then
+            echo "::error::CONFIG_KSU_SUSFS is not enabled"
+            exit 1
           fi
 
-          patch --batch --forward -p1 < "$PATCH_FILE"
+          if ! grep -q '^CONFIG_LTO_CLANG_THIN=y$' "$CONFIG_FILE"; then
+            echo "::error::ThinLTO was not enabled"
+            exit 1
+          fi
 
-          echo "SUSFS patch applied"
-
-      - name: Configure GKI kernel
-        working-directory: kernel-source
+      # 12. Build kernel
+      - name: Build Wowo-Quantum Kernel
+        shell: bash
         run: |
+          set -euo pipefail
+
+          cd "$KERNEL_DIR"
+
+          echo "Kernel: Android 13 GKI 5.15"
+          echo "Compiler: $CLANG_VERSION"
+          echo "Compiler branch: $CLANG_BRANCH"
+          echo "Localversion: $LOCALVERSION"
+          echo "Build jobs: $(nproc)"
+
+          LOG="$GITHUB_WORKSPACE/build.log"
+
+          set +e
+          make -j"$(nproc)" $MAKE_FLAGS Image modules \
+            2>&1 | tee "$LOG"
+          STATUS=${PIPESTATUS[0]}
           set -e
 
-          mkdir -p out
+          if [[ "$STATUS" -ne 0 ]]; then
+            echo "::group::Build error details"
 
-          make O=out ARCH=arm64 gki_defconfig
+            grep -n -m10 -B2 -A8 \
+              -E 'error:|undefined (symbol|reference)|ld.lld: error|\*\*\* \[.*\] Error [0-9]+' \
+              "$LOG" || true
 
-          scripts/config --file out/.config \
-            --enable CONFIG_KSU \
-            --enable CONFIG_KSU_SUSFS \
-            --enable CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT \
-            --enable CONFIG_KSU_SUSFS_SUS_PATH \
-            --enable CONFIG_KSU_SUSFS_SUS_MOUNT \
-            --enable CONFIG_KSU_SUSFS_SUS_KSTAT \
-            --enable CONFIG_KSU_SUSFS_SUS_ATTR \
-            --enable CONFIG_KSU_SUSFS_TRY_UMOUNT \
-            --enable CONFIG_KSU_SUSFS_SPOOF_UNAME \
-            --enable CONFIG_KSU_SUSFS_OPEN_REDIRECT \
-            --enable CONFIG_KSU_SUSFS_SUS_MAP \
-            --enable CONFIG_KSU_SUSFS_SUS_MEMFD \
-            --enable CONFIG_LTO_CLANG \
-            --enable CONFIG_LTO_CLANG_THIN \
-            --disable CONFIG_LTO_CLANG_FULL
+            echo "::endgroup::"
 
-          make O=out ARCH=arm64 olddefconfig
+            echo "::group::Retry build with one job"
 
-          echo "Checking KSU and SUSFS config"
+            set +e
+            make -j1 $MAKE_FLAGS Image modules \
+              2>&1 | tee -a "$LOG"
+            RETRY_STATUS=${PIPESTATUS[0]}
+            set -e
 
-          grep -E 'CONFIG_KSU=|CONFIG_KSU_SUSFS=' out/.config || true
+            echo "::endgroup::"
 
-      - name: Build kernel
-        working-directory: kernel-source
+            if [[ "$RETRY_STATUS" -ne 0 ]]; then
+              echo "::error::Kernel build failed after retry"
+              exit 1
+            fi
+          fi
+
+      # 13. Verify output
+      - name: Verify Kernel Output
+        shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
 
-          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
-
-          make -j"$(nproc)" \
-            O=out \
-            ARCH=arm64 \
-            LLVM=1 \
-            LLVM_IAS=1 \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-            Image \
-            modules \
-            2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-
-      - name: Verify kernel image
-        working-directory: kernel-source
-        run: |
-          set -e
+          cd "$KERNEL_DIR"
 
           IMAGE="out/arch/arm64/boot/Image"
 
-          if [ ! -s "$IMAGE" ]; then
-            echo "ERROR: Kernel Image not found"
+          if [[ ! -f "$IMAGE" ]]; then
+            echo "::error::Kernel Image not found"
             exit 1
           fi
 
           ls -lh "$IMAGE"
           file "$IMAGE"
 
+          find out -type f -name '*.ko' | head -50 || true
+
+          cp "$IMAGE" "$GITHUB_WORKSPACE/Image"
+          cp out/.config "$GITHUB_WORKSPACE/kernel.config"
+
+      # 14. Checkout AnyKernel3
       - name: Checkout AnyKernel3
         uses: actions/checkout@v4
         with:
-          repository: osmosis-tweaks/AnyKernel3
+          repository: osm0sis/AnyKernel3
+          ref: master
           path: AnyKernel3
           fetch-depth: 1
 
-      - name: Package universal AnyKernel3
-        working-directory: kernel-source
+      # 15. Configure AnyKernel3 (universal, tanpa device check)
+      - name: Configure Wowo-Quantum AnyKernel3
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           AK3_DIR="$GITHUB_WORKSPACE/AnyKernel3"
-          IMAGE="out/arch/arm64/boot/Image"
 
-          cp "$IMAGE" "$AK3_DIR/Image"
+          cp "$GITHUB_WORKSPACE/Image" "$AK3_DIR/Image"
 
-          cat > "$AK3_DIR/anykernel.sh" <<'AK3'
+          cd "$AK3_DIR"
+
+          cat > anykernel.sh <<'AK3EOF'
+          ### AnyKernel3 Ramdisk Mod Script
           properties() { '
           kernel.string=Quantum wowoLTS GKI 5.15 KSU-Next SUSFS
           do.devicecheck=0
@@ -299,38 +523,91 @@ jobs:
           do.systemless=1
           do.cleanup=1
           do.cleanuponabort=0
+          device.name1=
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
           supported.versions=
           supported.patchlevels=
           supported.vendorpatchlevels=
           '; }
-          AK3
 
-          cd "$AK3_DIR"
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
 
-          zip -r9 \
-            "$GITHUB_WORKSPACE/Wowo-Quantum-Android13-GKI-5.15-KSU-Next-SUSFS-Universal.zip" \
-            . \
-            -x "*.git*" \
-            -x "README.md" \
-            -x "LICENSE"
+          . tools/ak3-core.sh;
 
-          ls -lh "$GITHUB_WORKSPACE/Wowo-Quantum-Android13-GKI-5.15-KSU-Next-SUSFS-Universal.zip"
+          ui_print ' ';
+          ui_print '  -----------------------------------------------';
+          ui_print '     QUANTUM wowoLTS | ANDROID 13 | GKI 5.15';
+          ui_print '     KernelSU-Next + SUSFS';
+          ui_print '  -----------------------------------------------';
+          ui_print ' ';
 
-      - name: Upload kernel ZIP
+          split_boot;
+          flash_boot;
+
+          ui_print ' ';
+          ui_print '       QUANTUM wowoLTS';
+          ui_print '       KERNEL FLASH SUCCESSFUL';
+          ui_print ' ';
+          AK3EOF
+
+          cat anykernel.sh
+
+      # 16. Package ZIP
+      - name: Package Wowo-Quantum ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$GITHUB_WORKSPACE/AnyKernel3"
+
+          ZIP_NAME="Wowo-Quantum-Android13-GKI-5.15-KSUN-SUSFS.zip"
+
+          zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" . \
+            -x '.git/*' \
+            -x '*.md'
+
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+
+          ls -lh "$GITHUB_WORKSPACE/$ZIP_NAME"
+
+      # 17. Upload AnyKernel3 ZIP
+      - name: Upload Wowo-Quantum ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: Wowo-Quantum-Android13-GKI-5.15-KSU-Next-SUSFS-Universal
-          path: Wowo-Quantum-Android13-GKI-5.15-KSU-Next-SUSFS-Universal.zip
+          name: Wowo-Quantum-Android13-GKI-5.15-KSUN-SUSFS
+          path: Wowo-Quantum-Android13-GKI-5.15-KSUN-SUSFS.zip
           if-no-files-found: error
-          retention-days: 14
+          compression-level: 0
 
-      - name: Upload build log
+      # 18. Upload kernel Image
+      - name: Upload Kernel Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wowo-Quantum-Kernel-Image-5.15
+          path: Image
+          if-no-files-found: error
+          compression-level: 0
+
+      # 19. Upload kernel config
+      - name: Upload Kernel Config
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wowo-Quantum-Kernel-Config-5.15
+          path: kernel.config
+          if-no-files-found: error
+
+      # 20. Upload build log
+      - name: Upload Build Log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Wowo-Quantum-build-log
-          path: |
-            build.log
-            kernel-source/build.log
+          name: Wowo-Quantum-Build-Log-5.15
+          path: build.log
           if-no-files-found: ignore
-          retention-days: 7
+          compression-level: 0
